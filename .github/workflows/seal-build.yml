@@ -1,0 +1,111 @@
+# Sealed-libraries build of jetty-http. Upstream builds 9.4.x on Jenkins only
+# (Jenkinsfile "Build / Test - JDK8": `mvn -V -B -e clean install
+# -Dunix.socket.tmp=/tmp/unixsocket` with MAVEN_OPTS=-Xms2g -Xmx4g; the JDK11/17
+# stages are commented out in this version), and ships no GitHub Actions build or
+# test workflow. This workflow mirrors that JDK 8 stage, scoped to jetty-http and
+# the modules it depends on, plus legs that run the jetty-server, jetty-client and
+# tests/test-integration RFC2616 suites, which exercise jetty-http's parser/URI code.
+name: seal-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Surefire -Dtest selector; empty runs the full suite"
+        required: false
+        default: ""
+
+env:
+  MAVEN_VERSION: 3.9.11
+  MAVEN_OPTS: -Xms2g -Xmx4g -Djava.awt.headless=true
+  JAVA_TOOL_OPTIONS: -XX:-UseContainerSupport
+  LC_ALL: C.UTF-8
+  LANG: C.UTF-8
+  # Non-test gates (javadoc, checkstyle, enforcer, signing, license headers, spotbugs, pmd) are off.
+  MVN_COMMON: >-
+    -V -B -e --no-transfer-progress -Dunix.socket.tmp=/tmp/unixsocket
+    -Dmaven.javadoc.skip=true -Dcheckstyle.skip=true -Denforcer.skip=true -Dgpg.skip=true
+    -Dlicense.skip=true -Dspotbugs.skip=true -Dpmd.skip=true
+
+jobs:
+  build:
+    name: ${{ matrix.leg }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [http, server, client, rfc2616]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 8
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "8"
+          cache: maven
+
+      - name: Cache Maven distribution
+        id: mvn-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/apache-maven-${{ env.MAVEN_VERSION }}
+          key: apache-maven-${{ env.MAVEN_VERSION }}
+
+      - name: Install Maven
+        run: |
+          if [ ! -x "$HOME/apache-maven-$MAVEN_VERSION/bin/mvn" ]; then
+            curl -fsSL "https://archive.apache.org/dist/maven/maven-3/$MAVEN_VERSION/binaries/apache-maven-$MAVEN_VERSION-bin.tar.gz" | tar -xz -C "$HOME"
+          fi
+          echo "$HOME/apache-maven-$MAVEN_VERSION/bin" >> "$GITHUB_PATH"
+          mkdir -p /tmp/unixsocket
+
+      - name: Build and test (${{ matrix.leg }})
+        shell: bash
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+          LEG: ${{ matrix.leg }}
+        run: |
+          set -euo pipefail
+          TESTS=()
+          if [ -n "$TEST_FILTER" ]; then
+            TESTS=("-Dtest=$TEST_FILTER" -Dsurefire.failIfNoSpecifiedTests=false -DfailIfNoTests=false)
+          fi
+          case "$LEG" in
+            http)
+              # jetty-http and its upstream modules (jetty-util, jetty-jmx, jetty-io), full suites.
+              mvn $MVN_COMMON clean install -pl jetty-http -am "${TESTS[@]}"
+              ;;
+            server|client)
+              mvn $MVN_COMMON clean install -pl "jetty-$LEG" -am -DskipTests
+              mvn $MVN_COMMON install -pl "jetty-$LEG" "${TESTS[@]}"
+              ;;
+            rfc2616)
+              mvn $MVN_COMMON clean install -DskipTests -am \
+                -pl jetty-webapp,jetty-deploy,jetty-rewrite,jetty-client,apache-jsp,jetty-http2/http2-server,jetty-alpn/jetty-alpn-server
+              # tests/ parent poms and the rfc2616 test webapp are not published to Central.
+              mvn $MVN_COMMON install -N -f tests/pom.xml
+              mvn $MVN_COMMON install -N -f tests/test-webapps/pom.xml
+              mvn $MVN_COMMON install -DskipTests -f tests/test-webapps/test-webapp-rfc2616/pom.xml
+              if [ -n "$TEST_FILTER" ]; then
+                mvn $MVN_COMMON install -f tests/test-integration/pom.xml "${TESTS[@]}"
+              else
+                mvn $MVN_COMMON install -f tests/test-integration/pom.xml '-Dtest=RFC2616*Test'
+              fi
+              ;;
+          esac
+
+      - name: Test results and skip reasons
+        if: always()
+        run: python3 .github/seal/surefire-summary.py .
+
+      - name: Upload jetty-http artifacts
+        if: matrix.leg == 'http'
+        uses: actions/upload-artifact@v4
+        with:
+          name: jetty-http-artifacts
+          if-no-files-found: error
+          path: |
+            jetty-http/target/jetty-http-9.4.58.v20250814.jar
+            jetty-http/target/jetty-http-9.4.58.v20250814-tests.jar
