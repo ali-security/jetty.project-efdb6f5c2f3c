@@ -135,11 +135,25 @@ public class HttpParser
         CHUNK_SIZE,
         CHUNK_PARAMS,
         CHUNK,
+        CHUNK_END,
         CONTENT_END,
         TRAILER,
         END,
         CLOSE,  // The associated stream/endpoint should be closed
         CLOSED  // The associated stream/endpoint is at EOF
+    }
+
+    public enum ChunkSizeState
+    {
+        SIZE,
+        EXT_BWS,
+        EXT_NAME_BWS_BEFORE,
+        EXT_NAME,
+        EXT_NAME_BWS_AFTER,
+        EXT_VALUE_BWS_BEFORE,
+        EXT_VALUE_OPEN_QUOTE,
+        EXT_VALUE,
+        EXT_VALUE_CLOSE_QUOTE,
     }
 
     private static final EnumSet<State> __idleStates = EnumSet.of(State.START, State.END, State.CLOSE, State.CLOSED);
@@ -170,20 +184,24 @@ public class HttpParser
     private HttpMethod _method;
     private String _methodString;
     private HttpVersion _version;
-    private EndOfContent _endOfContent;
+    private EndOfContent _endOfContent = EndOfContent.UNKNOWN_CONTENT;
     private boolean _hasContentLength;
     private boolean _hasTransferEncoding;
     private long _contentLength = -1;
     private long _contentPosition;
-    private int _chunkLength;
-    private int _chunkPosition;
+    private int _chunkSizeDigits;
+    private long _chunkLength;
+    private long _chunkOffset;
     private boolean _headResponse;
     private boolean _cr;
+    private boolean _lfWithoutCr;
     private ByteBuffer _contentChunk;
     private Trie<HttpField> _fieldCache;
 
     private int _length;
     private final StringBuilder _string = new StringBuilder();
+    private ChunkSizeState _chunkSizeState = ChunkSizeState.SIZE;
+    private boolean _chunkQuotedEscape = false;
 
     static
     {
@@ -450,7 +468,7 @@ public class HttpParser
     private HttpTokens.Token next(ByteBuffer buffer)
     {
         byte ch = buffer.get();
-
+        addAndCheckHeadersSize(1);
         HttpTokens.Token t = HttpTokens.TOKENS[0xff & ch];
 
         switch (t.getType())
@@ -459,6 +477,9 @@ public class HttpParser
                 throw new IllegalCharacterException(_state, t, buffer);
 
             case LF:
+                // Remember whether this LF was a bare LF (not preceded by CR),
+                // so that chunk lines and trailers can reject it.
+                _lfWithoutCr = !_cr;
                 _cr = false;
                 break;
 
@@ -469,9 +490,6 @@ public class HttpParser
                 _cr = true;
                 if (buffer.hasRemaining())
                 {
-                    // Don't count the CRs and LFs of the chunked encoding.
-                    if (_maxHeaderBytes > 0 && (_state == State.HEADER || _state == State.TRAILER))
-                        _headerBytes++;
                     return next(buffer);
                 }
 
@@ -496,6 +514,26 @@ public class HttpParser
         return t;
     }
 
+    private void addAndCheckHeadersSize(int delta)
+    {
+        if (_maxHeaderBytes <= 0)
+            return;
+        if (_state.ordinal() <= State.HEADER.ordinal() ||
+            (_state == State.CHUNK_SIZE && _chunkSizeState != ChunkSizeState.SIZE) ||
+            _state == State.TRAILER)
+        {
+            _headerBytes += delta;
+            if (_headerBytes > _maxHeaderBytes)
+            {
+                if (_state == State.URI)
+                    throw new BadMessageException(HttpStatus.URI_TOO_LONG_414);
+                if (_requestHandler != null)
+                    throw new BadMessageException(HttpStatus.REQUEST_HEADER_FIELDS_TOO_LARGE_431);
+                throw new BadMessageException(_responseStatus, "Response Header Bytes Too Large");
+            }
+        }
+    }
+
     /* Quick lookahead for the start state looking for a request method or an HTTP version,
      * otherwise skip white space until something else to parse.
      */
@@ -507,7 +545,9 @@ public class HttpParser
             if (_method != null)
             {
                 _methodString = _method.asString();
-                buffer.position(buffer.position() + _methodString.length() + 1);
+                int delta = _methodString.length() + 1;
+                buffer.position(buffer.position() + delta);
+                addAndCheckHeadersSize(delta);
 
                 setState(State.SPACE1);
                 return;
@@ -518,7 +558,9 @@ public class HttpParser
             _version = HttpVersion.lookAheadGet(buffer);
             if (_version != null)
             {
-                buffer.position(buffer.position() + _version.asString().length() + 1);
+                int delta = _version.asString().length() + 1;
+                buffer.position(buffer.position() + delta);
+                addAndCheckHeadersSize(delta);
                 setState(State.SPACE1);
                 return;
             }
@@ -550,13 +592,6 @@ public class HttpParser
 
                 default:
                     break;
-            }
-
-            // count this white space as a header byte to avoid DOS
-            if (_maxHeaderBytes > 0 && ++_headerBytes > _maxHeaderBytes)
-            {
-                LOG.warn("padding is too large >" + _maxHeaderBytes);
-                throw new BadMessageException(HttpStatus.BAD_REQUEST_400);
             }
         }
     }
@@ -609,23 +644,6 @@ public class HttpParser
             HttpTokens.Token t = next(buffer);
             if (t == null)
                 break;
-
-            if (_maxHeaderBytes > 0 && ++_headerBytes > _maxHeaderBytes)
-            {
-                if (_state == State.URI)
-                {
-                    LOG.warn("URI is too large >" + _maxHeaderBytes);
-                    throw new BadMessageException(HttpStatus.URI_TOO_LONG_414);
-                }
-                else
-                {
-                    if (_requestHandler != null)
-                        LOG.warn("request is too large >" + _maxHeaderBytes);
-                    else
-                        LOG.warn("response is too large >" + _maxHeaderBytes);
-                    throw new BadMessageException(HttpStatus.REQUEST_HEADER_FIELDS_TOO_LARGE_431);
-                }
-            }
 
             switch (_state)
             {
@@ -719,8 +737,10 @@ public class HttpParser
                                 // quick scan for space or EoBuffer
                                 if (buffer.hasArray())
                                 {
+                                    // look ahead for the space after the URI
                                     byte[] array = buffer.array();
-                                    int p = buffer.arrayOffset() + buffer.position();
+                                    int position = buffer.position();
+                                    int p = buffer.arrayOffset() + position;
                                     int l = buffer.arrayOffset() + buffer.limit();
                                     int i = p;
                                     while (i < l && array[i] > HttpTokens.SPACE)
@@ -729,18 +749,15 @@ public class HttpParser
                                     }
 
                                     int len = i - p;
-                                    _headerBytes += len;
-
-                                    if (_maxHeaderBytes > 0 && ++_headerBytes > _maxHeaderBytes)
-                                    {
-                                        LOG.warn("URI is too large >" + _maxHeaderBytes);
-                                        throw new BadMessageException(HttpStatus.URI_TOO_LONG_414);
-                                    }
+                                    buffer.position(position + len);
+                                    addAndCheckHeadersSize(len);
                                     _uri.append(array, p - 1, len + 1);
-                                    buffer.position(i - buffer.arrayOffset());
                                 }
                                 else
+                                {
+                                    // Copy URI byte by byte
                                     _uri.append(t.getByte());
+                                }
                             }
                             break;
 
@@ -835,24 +852,27 @@ public class HttpParser
 
                                 if (version != null)
                                 {
-                                    int pos = buffer.position() + version.asString().length() - 1;
-                                    if (pos < buffer.limit())
+                                    int position = buffer.position();
+                                    int endOfVersion = position + version.asString().length() - 1;
+                                    if (endOfVersion < buffer.limit())
                                     {
-                                        byte n = buffer.get(pos);
+                                        byte n = buffer.get(endOfVersion);
                                         if (n == HttpTokens.CARRIAGE_RETURN)
                                         {
                                             _cr = true;
                                             _version = version;
                                             checkVersion();
                                             _string.setLength(0);
-                                            buffer.position(pos + 1);
+                                            buffer.position(endOfVersion + 1);
+                                            addAndCheckHeadersSize(endOfVersion + 1 - position);
                                         }
                                         else if (n == HttpTokens.LINE_FEED)
                                         {
                                             _version = version;
                                             checkVersion();
                                             _string.setLength(0);
-                                            buffer.position(pos);
+                                            buffer.position(endOfVersion);
+                                            addAndCheckHeadersSize(endOfVersion - position);
                                         }
                                     }
                                 }
@@ -1103,7 +1123,7 @@ public class HttpParser
 
     private long convertContentLength(String valueString)
     {
-        if (valueString == null || valueString.length() == 0)
+        if (valueString == null || valueString.isEmpty())
             throw new BadMessageException("Invalid Content-Length Value", new NumberFormatException());
 
         long value = 0;
@@ -1132,15 +1152,8 @@ public class HttpParser
             HttpTokens.Token t = next(buffer);
             if (t == null)
                 break;
-
-            if (_maxHeaderBytes > 0 && ++_headerBytes > _maxHeaderBytes)
-            {
-                boolean header = _state == State.HEADER;
-                LOG.warn("{} is too large {}>{}", header ? "Header" : "Trailer", _headerBytes, _maxHeaderBytes);
-                throw new BadMessageException(header
-                    ? HttpStatus.REQUEST_HEADER_FIELDS_TOO_LARGE_431
-                    : HttpStatus.PAYLOAD_TOO_LARGE_413);
-            }
+            if (_state == State.TRAILER && t.getType() == HttpTokens.Type.LF && _lfWithoutCr)
+                checkLfChunkTermination();
 
             switch (_fieldState)
             {
@@ -1300,37 +1313,45 @@ public class HttpParser
                                     _header = cachedField.getHeader();
                                     _headerString = n;
 
-                                    if (v == null)
+                                    int position = buffer.position();
+                                    int delta = n.length() + 1;
+                                    int posAfterName = position + delta;
+
+                                    if (v == null || (posAfterName + v.length()) >= buffer.limit())
                                     {
                                         // Header only
                                         setState(FieldState.VALUE);
                                         _string.setLength(0);
                                         _length = 0;
-                                        buffer.position(buffer.position() + n.length() + 1);
+                                        buffer.position(posAfterName);
+                                        addAndCheckHeadersSize(delta);
                                         break;
                                     }
 
                                     // Header and value
-                                    int pos = buffer.position() + n.length() + v.length() + 1;
-                                    byte peek = buffer.get(pos);
+                                    int posAfterValue = position + n.length() + v.length() + 1;
+                                    byte peek = buffer.get(posAfterValue);
                                     if (peek == HttpTokens.CARRIAGE_RETURN || peek == HttpTokens.LINE_FEED)
                                     {
                                         _field = cachedField;
                                         _valueString = v;
-                                        setState(FieldState.IN_VALUE);
-
-                                        if (peek == HttpTokens.CARRIAGE_RETURN)
+                                        buffer.position(posAfterValue + 1);
+                                        addAndCheckHeadersSize(posAfterValue + 1 - position);
+                                        if (peek == HttpTokens.LINE_FEED)
                                         {
-                                            _cr = true;
-                                            buffer.position(pos + 1);
+                                            if (_state == State.TRAILER)
+                                                checkLfChunkTermination();
+                                            setState(FieldState.FIELD);
+                                            break;
                                         }
-                                        else
-                                            buffer.position(pos);
+                                        _cr = true;
+                                        setState(FieldState.IN_VALUE);
                                         break;
                                     }
                                     setState(FieldState.IN_VALUE);
                                     setString(v);
-                                    buffer.position(pos);
+                                    buffer.position(posAfterValue);
+                                    addAndCheckHeadersSize(posAfterValue - position);
                                     break;
                                 }
                             }
@@ -1572,6 +1593,7 @@ public class HttpParser
                     if (b != HttpTokens.CARRIAGE_RETURN && b != HttpTokens.LINE_FEED)
                         break;
                     buffer.get();
+                    addAndCheckHeadersSize(1);
                     ++whiteSpace;
                 }
                 if (debug && whiteSpace > 0)
@@ -1615,7 +1637,6 @@ public class HttpParser
                     case CONTENT:
                     case CHUNKED_CONTENT:
                     case CHUNK_SIZE:
-                    case CHUNK_PARAMS:
                     case CHUNK:
                         setState(State.CLOSED);
                         _handler.earlyEOF();
@@ -1731,14 +1752,17 @@ public class HttpParser
                     HttpTokens.Token t = next(buffer);
                     if (t == null)
                         break;
+
+                    _chunkOffset = 0;
                     switch (t.getType())
                     {
                         case LF:
+                            if (_lfWithoutCr)
+                                checkLfChunkTermination();
                             break;
 
                         case DIGIT:
                             _chunkLength = t.getHexDigit();
-                            _chunkPosition = 0;
                             setState(State.CHUNK_SIZE);
                             break;
 
@@ -1746,7 +1770,6 @@ public class HttpParser
                             if (t.isHexDigit())
                             {
                                 _chunkLength = t.getHexDigit();
-                                _chunkPosition = 0;
                                 setState(State.CHUNK_SIZE);
                                 break;
                             }
@@ -1760,87 +1783,45 @@ public class HttpParser
 
                 case CHUNK_SIZE:
                 {
-                    HttpTokens.Token t = next(buffer);
-                    if (t == null)
-                        break;
-
-                    switch (t.getType())
-                    {
-                        case LF:
-                            if (_chunkLength == 0)
-                            {
-                                setState(State.TRAILER);
-                                if (_handler.contentComplete())
-                                    return true;
-                            }
-                            else
-                                setState(State.CHUNK);
-                            break;
-
-                        case SPACE:
-                            setState(State.CHUNK_PARAMS);
-                            break;
-
-                        default:
-                            if (t.isHexDigit())
-                            {
-                                if (_chunkLength > MAX_CHUNK_LENGTH)
-                                    throw new BadMessageException(HttpStatus.PAYLOAD_TOO_LARGE_413);
-                                _chunkLength = _chunkLength * 16 + t.getHexDigit();
-                            }
-                            else
-                            {
-                                setState(State.CHUNK_PARAMS);
-                            }
-                    }
-                    break;
-                }
-
-                case CHUNK_PARAMS:
-                {
-                    HttpTokens.Token t = next(buffer);
-                    if (t == null)
-                        break;
-
-                    switch (t.getType())
-                    {
-                        case LF:
-                            if (_chunkLength == 0)
-                            {
-                                setState(State.TRAILER);
-                                if (_handler.contentComplete())
-                                    return true;
-                            }
-                            else
-                                setState(State.CHUNK);
-                            break;
-                        default:
-                            break; // TODO review
-                    }
+                    if (parseChunkSize(buffer))
+                        return true;
                     break;
                 }
 
                 case CHUNK:
                 {
-                    int chunk = _chunkLength - _chunkPosition;
-                    if (chunk == 0)
+                    long chunkLength = _chunkLength - _chunkOffset;
+                    if (chunkLength == 0)
                     {
-                        setState(State.CHUNKED_CONTENT);
+                        setState(State.CHUNK_END);
                     }
                     else
                     {
+                        int length = (int)Math.min(remaining, chunkLength);
                         _contentChunk = buffer.asReadOnlyBuffer();
+                        _contentChunk.limit(_contentChunk.position() + length);
 
-                        if (remaining > chunk)
-                            _contentChunk.limit(_contentChunk.position() + chunk);
-                        chunk = _contentChunk.remaining();
-
-                        _contentPosition += chunk;
-                        _chunkPosition += chunk;
-                        buffer.position(buffer.position() + chunk);
+                        _contentPosition += length;
+                        _chunkOffset += length;
+                        buffer.position(buffer.position() + length);
                         if (_handler.content(_contentChunk))
                             return true;
                     }
+                    break;
+                }
+
+                case CHUNK_END:
+                {
+                    HttpTokens.Token t = next(buffer);
+                    if (t == null)
+                        break;
+
+                    // We must be exactly on a line-terminator after consuming the chunk.
+                    if (t.getType() != HttpTokens.Type.LF)
+                        throw new IllegalCharacterException(_state, t, buffer);
+                    if (_lfWithoutCr)
+                        checkLfChunkTermination();
+                    setState(State.CHUNKED_CONTENT);
                     break;
                 }
 
@@ -1857,6 +1838,254 @@ public class HttpParser
             remaining = buffer.remaining();
         }
         return false;
+    }
+
+    private boolean parseChunkSize(ByteBuffer buffer)
+    {
+        while (_state == State.CHUNK_SIZE && buffer.hasRemaining())
+        {
+            HttpTokens.Token t = next(buffer);
+            if (t == null)
+                break;
+
+            switch (_chunkSizeState)
+            {
+                case SIZE:
+                {
+                    if (t.getType() == HttpTokens.Type.LF)
+                    {
+                        if (chunkSizeEnd(t))
+                            return true;
+                    }
+                    else if (t.isHexDigit())
+                    {
+                        if (_chunkLength > MAX_CHUNK_LENGTH)
+                            throw new BadMessageException(HttpStatus.PAYLOAD_TOO_LARGE_413);
+                        // Allow at most 16 digits (8 bytes).
+                        if (++_chunkSizeDigits == 16)
+                            throw new BadMessageException(HttpStatus.BAD_REQUEST_400);
+                        _chunkLength = _chunkLength * 16 + t.getHexDigit();
+                        // Check for overflow.
+                        if (_chunkLength < 0)
+                            throw new BadMessageException(HttpStatus.BAD_REQUEST_400);
+                    }
+                    else if (isBWS(t))
+                        setChunkSizeState(ChunkSizeState.EXT_BWS);
+                    else if (t.getChar() == ';')
+                        setChunkSizeState(ChunkSizeState.EXT_NAME_BWS_BEFORE);
+                    else
+                        throw new IllegalCharacterException(_state, t, buffer);
+                    break;
+                }
+                case EXT_BWS:
+                {
+                    if (t.getChar() == ';')
+                        setChunkSizeState(ChunkSizeState.EXT_NAME_BWS_BEFORE);
+                    else if (!isBWS(t))
+                        throw new IllegalCharacterException(_state, t, buffer);
+                    break;
+                }
+                case EXT_NAME_BWS_BEFORE:
+                {
+                    if (isTchar(t))
+                        setChunkSizeState(ChunkSizeState.EXT_NAME);
+                    else if (!isBWS(t))
+                        throw new IllegalCharacterException(_state, t, buffer);
+                    break;
+                }
+                case EXT_NAME:
+                {
+                    if (t.getType() == HttpTokens.Type.LF)
+                    {
+                        if (chunkSizeEnd(t))
+                            return true;
+                    }
+                    else if (t.getChar() == ';')
+                        setChunkSizeState(ChunkSizeState.EXT_NAME_BWS_BEFORE);
+                    else if (isBWS(t))
+                        setChunkSizeState(ChunkSizeState.EXT_NAME_BWS_AFTER);
+                    else if (t.getChar() == '=')
+                        setChunkSizeState(ChunkSizeState.EXT_VALUE_BWS_BEFORE);
+                    else if (!isTchar(t))
+                        throw new IllegalCharacterException(_state, t, buffer);
+                    break;
+                }
+                case EXT_NAME_BWS_AFTER:
+                {
+                    if (t.getChar() == ';')
+                        setChunkSizeState(ChunkSizeState.EXT_NAME_BWS_BEFORE);
+                    else if (t.getChar() == '=')
+                        setChunkSizeState(ChunkSizeState.EXT_VALUE_BWS_BEFORE);
+                    else if (!isBWS(t))
+                        throw new IllegalCharacterException(_state, t, buffer);
+                    break;
+                }
+                case EXT_VALUE_BWS_BEFORE:
+                {
+                    if (t.getChar() == '"')
+                        setChunkSizeState(ChunkSizeState.EXT_VALUE_OPEN_QUOTE);
+                    else if (isTchar(t))
+                        setChunkSizeState(ChunkSizeState.EXT_VALUE);
+                    else if (!isBWS(t))
+                        throw new IllegalCharacterException(_state, t, buffer);
+                    break;
+                }
+                case EXT_VALUE_OPEN_QUOTE:
+                {
+                    if (_chunkQuotedEscape)
+                    {
+                        if (!isQuotedPair(t))
+                            throw new IllegalCharacterException(_state, t, buffer);
+                        _chunkQuotedEscape = false;
+                    }
+                    else if (t.getChar() == '\\')
+                        _chunkQuotedEscape = true;
+                    else if (t.getChar() == '"')
+                        setChunkSizeState(ChunkSizeState.EXT_VALUE_CLOSE_QUOTE);
+                    else if (!isQdText(t))
+                        throw new IllegalCharacterException(_state, t, buffer);
+                    break;
+                }
+                case EXT_VALUE:
+                {
+                    if (t.getType() == HttpTokens.Type.LF)
+                    {
+                        if (chunkSizeEnd(t))
+                            return true;
+                    }
+                    else if (isBWS(t))
+                        setChunkSizeState(ChunkSizeState.EXT_BWS);
+                    else if (t.getChar() == ';')
+                        setChunkSizeState(ChunkSizeState.EXT_NAME_BWS_BEFORE);
+                    else if (!isTchar(t))
+                        throw new IllegalCharacterException(_state, t, buffer);
+                    break;
+                }
+                case EXT_VALUE_CLOSE_QUOTE:
+                {
+                    if (t.getType() == HttpTokens.Type.LF)
+                    {
+                        if (chunkSizeEnd(t))
+                            return true;
+                    }
+                    else if (isBWS(t))
+                        setChunkSizeState(ChunkSizeState.EXT_BWS);
+                    else if (t.getChar() == ';')
+                        setChunkSizeState(ChunkSizeState.EXT_NAME_BWS_BEFORE);
+                    else
+                        throw new IllegalCharacterException(_state, t, buffer);
+                    break;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean chunkSizeEnd(HttpTokens.Token t)
+    {
+        if (_lfWithoutCr)
+            checkLfChunkTermination();
+        setChunkSizeState(ChunkSizeState.SIZE);
+        _chunkSizeDigits = 0;
+        if (_chunkLength == 0)
+        {
+            setState(State.TRAILER);
+            return _handler.contentComplete();
+        }
+        else
+        {
+            setState(State.CHUNK);
+            return false;
+        }
+    }
+
+    /**
+     * Chunk-size lines, chunk data and trailer lines must be terminated by CRLF,
+     * as defined in RFC-7230[4.1]. A bare LF is only accepted when the compliance
+     * mode allows {@link HttpComplianceSection#NO_LF_CHUNK_TERMINATION} to be violated.
+     *
+     * @throws BadMessageException if a bare LF terminator is not allowed
+     */
+    private void checkLfChunkTermination()
+    {
+        if (complianceViolation(HttpComplianceSection.NO_LF_CHUNK_TERMINATION))
+            throw new BadMessageException(HttpStatus.BAD_REQUEST_400, "Bad EOL in chunk");
+    }
+
+    /**
+     * Bad white space is defined in RFC-9110[5.6.3].
+     *
+     * @param t the token
+     * @return whether the token is a bad white space
+     */
+    private boolean isBWS(HttpTokens.Token t)
+    {
+        return t.getType() == HttpTokens.Type.SPACE || t.getType() == HttpTokens.Type.HTAB;
+    }
+
+    /**
+     * Token and token characters are defined in RFC-9110[5.6.2].
+     *
+     * @param t the token
+     * @return whether the token is a token character
+     */
+    private boolean isTchar(HttpTokens.Token t)
+    {
+        switch (t.getType())
+        {
+            case TCHAR:
+            case DIGIT:
+            case ALPHA:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    /**
+     * Text inside quotes (qdtext) is defined in RFC-9110[5.6.4].
+     *
+     * @param t the token
+     * @return whether the token is quoted text
+     */
+    private boolean isQdText(HttpTokens.Token t)
+    {
+        switch (t.getType())
+        {
+            case HTAB:
+            case SPACE:
+            case OTEXT:
+                return true;
+            default:
+            {
+                char c = t.getChar();
+                return c == 0x21 || (c >= 0x23 && c <= 0x5B) || (c >= 0x5D && c <= 0x7E);
+            }
+        }
+    }
+
+    /**
+     * Escaped text inside quotes (quoted-pair) is defined in RFC-9110[5.6.4].
+     *
+     * @param t the token
+     * @return whether the token is a quoted pair
+     */
+    private boolean isQuotedPair(HttpTokens.Token t)
+    {
+        switch (t.getType())
+        {
+            case HTAB:
+            case SPACE:
+            case COLON:
+            case TCHAR:
+            case VCHAR:
+            case DIGIT:
+            case ALPHA:
+            case OTEXT:
+                return true;
+            default:
+                return false;
+        }
     }
 
     public boolean isAtEOF()
@@ -1893,17 +2122,37 @@ public class HttpParser
         if (_state == State.CLOSE || _state == State.CLOSED)
             return;
 
-        setState(State.START);
-        _endOfContent = EndOfContent.UNKNOWN_CONTENT;
-        _contentLength = -1;
-        _hasContentLength = false;
-        _hasTransferEncoding = false;
-        _contentPosition = 0;
+        _uri.reset();
+        _string.setLength(0);
+        _field = null;
+        _header = null;
+        _headerString = null;
+        _valueString = null;
         _responseStatus = 0;
-        _contentChunk = null;
         _headerBytes = 0;
         _host = false;
         _headerComplete = false;
+        _state = State.START;
+        _fieldState = FieldState.FIELD;
+        _eof = false;
+        _method = null;
+        _methodString = null;
+        _version = null;
+        _endOfContent = EndOfContent.UNKNOWN_CONTENT;
+        _hasContentLength = false;
+        _hasTransferEncoding = false;
+        _contentLength = -1;
+        _contentPosition = 0;
+        _chunkSizeDigits = 0;
+        _chunkLength = 0;
+        _chunkOffset = 0;
+        _headResponse = false;
+        _cr = false;
+        _lfWithoutCr = false;
+        _contentChunk = null;
+        _length = 0;
+        _chunkSizeState = ChunkSizeState.SIZE;
+        _chunkQuotedEscape = false;
     }
 
     protected void setState(State state)
@@ -1918,6 +2167,13 @@ public class HttpParser
         if (debug)
             LOG.debug("{}:{} --> {}", _state, _field != null ? _field : _headerString != null ? _headerString : _string, state);
         _fieldState = state;
+    }
+
+    private void setChunkSizeState(ChunkSizeState state)
+    {
+        if (debug)
+            LOG.debug("{}:{} --> {}", _state, _chunkSizeState, state);
+        _chunkSizeState = state;
     }
 
     public Trie<HttpField> getFieldCache()
