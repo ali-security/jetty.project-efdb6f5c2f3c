@@ -19,6 +19,7 @@
 package org.eclipse.jetty.http;
 
 import java.io.UnsupportedEncodingException;
+import java.net.InetAddress;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.charset.Charset;
@@ -189,6 +190,65 @@ public class HttpURI
     static boolean isUnreservedPctEncodedOrSubDelim(char c)
     {
         return c < __unreservedPctEncodedSubDelims.length && __unreservedPctEncodedSubDelims[c];
+    }
+
+    /**
+     * Is the ':' at the given index followed by the "//" that introduces an authority.
+     *
+     * @param uri the URI being parsed
+     * @param i the index of the ':'
+     * @param end the index after the last character of the URI
+     * @return true if an authority follows the ':'
+     */
+    private static boolean isAuthorityAhead(String uri, int i, int end)
+    {
+        return i + 2 < end && uri.charAt(i + 1) == '/' && uri.charAt(i + 2) == '/';
+    }
+
+    /**
+     * Validate the scheme of a URI that has an authority.
+     * <p>A scheme that is not well formed (eg "https&gt;") may be interpreted differently
+     * by other parsers (eg browsers), which may then extract a different authority.</p>
+     *
+     * @param scheme the scheme to validate
+     * @throws IllegalArgumentException if the scheme is not valid
+     */
+    private static void validateScheme(String scheme)
+    {
+        //  scheme = ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )
+        if (scheme == null || scheme.isEmpty())
+            throw new IllegalArgumentException("Bad scheme");
+        for (int i = 0; i < scheme.length(); i++)
+        {
+            char c = scheme.charAt(i);
+            boolean valid = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                (i > 0 && ((c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.'));
+            if (!valid)
+                throw new IllegalArgumentException("Bad scheme");
+        }
+    }
+
+    /**
+     * Validate a bracketed IPv6 literal (eg "[::1]" or "[::ffff:127.0.0.1]").
+     * <p>The literal must contain a ':' (as every IPv6 address does), so that
+     * {@link InetAddress#getByName(String)} only ever checks its syntax and never
+     * falls back to a name resolution.</p>
+     *
+     * @param inetAddress the bracketed IPv6 literal to validate
+     * @throws IllegalArgumentException if the literal is not a valid IPv6 address
+     */
+    private static void validateInetAddress(String inetAddress)
+    {
+        if (inetAddress.indexOf(':') < 0)
+            throw new IllegalArgumentException("Bad [IPv6] address");
+        try
+        {
+            InetAddress.getByName(inetAddress);
+        }
+        catch (Throwable e)
+        {
+            throw new IllegalArgumentException("Bad [IPv6] address", e);
+        }
     }
 
     static
@@ -390,7 +450,13 @@ public class HttpURI
         _uri = uri;
 
         if (HttpMethod.CONNECT.is(method))
+        {
             parse(State.HOST, uri, 0, uri.length());
+            // The authority-form of a CONNECT target has neither a query nor a fragment
+            // (eg "host?@evil.com" or "[::1]#f"), so it cannot end the authority.
+            if (_path != null && _path.isEmpty())
+                throw new IllegalArgumentException("Bad authority");
+        }
         else
             parse(uri.startsWith("/") ? State.PATH : State.START, uri, 0, uri.length());
     }
@@ -433,7 +499,8 @@ public class HttpURI
                     switch (c)
                     {
                         case '/':
-                            mark = i;
+                            pathMark = mark = i;
+                            segment = mark + 1;
                             state = State.HOST_OR_PATH;
                             break;
                         case ';':
@@ -471,6 +538,19 @@ public class HttpURI
                             pathMark = segment = i;
                             state = State.PATH;
                             break;
+                        case ':':
+                            // An empty scheme in front of an authority (eg "://host/path") is not valid
+                            if (isAuthorityAhead(uri, i, end))
+                                throw new IllegalArgumentException("Bad scheme");
+                            mark = i;
+                            if (_scheme == null)
+                                state = State.SCHEME_OR_PATH;
+                            else
+                            {
+                                pathMark = segment = i;
+                                state = State.PATH;
+                            }
+                            break;
                         default:
                             mark = i;
                             if (_scheme == null)
@@ -491,6 +571,10 @@ public class HttpURI
                     {
                         case ':':
                             // must have been a scheme
+                            // A scheme in front of an authority must be valid, as another parser
+                            // could otherwise read a different authority from the same URI
+                            if (isAuthorityAhead(uri, i, end))
+                                validateScheme(uri.substring(mark, i));
                             _scheme = uri.substring(mark, i);
                             // Start again with scheme set
                             state = State.START;
@@ -596,6 +680,21 @@ public class HttpURI
                             encoded = true;
                             break;
                         case '#':
+                        case '?':
+                            // A query or fragment terminates the authority (with an empty path), exactly
+                            // as a browser reads it, so the host is never taken from beyond this point
+                            // (eg "http://good.com?@evil.com" and "http://good.com#@evil.com" are good.com).
+                            if (encodedCharacters > 0)
+                                throw new IllegalArgumentException("Bad authority");
+                            _host = uri.substring(mark, i);
+                            if (_host.isEmpty())
+                                throw new IllegalArgumentException("Bad authority");
+                            encoded = false;
+                            pathMark = mark = i;
+                            segment = mark + 1;
+                            state = State.PATH;
+                            i--;
+                            break;
                         case ';':
                             throw new IllegalArgumentException("Bad authority");
 
@@ -621,23 +720,52 @@ public class HttpURI
                         case '/':
                             throw new IllegalArgumentException("No closing ']' for ipv6 in " + uri);
                         case ']':
-                            c = uri.charAt(++i);
-                            _host = uri.substring(mark, i);
+                        {
+                            i++;
+                            String host = uri.substring(mark, i);
+                            validateInetAddress(host);
+                            _host = host;
+                            if (i == end)
+                            {
+                                // the IPv6 literal is all that is left of the URI (eg "http://[::1]")
+                                mark = i;
+                                state = State.HOST;
+                                break;
+                            }
+                            c = uri.charAt(i);
                             if (c == ':')
                             {
                                 mark = i + 1;
                                 state = State.PORT;
                             }
-                            else
+                            else if (c == '/')
                             {
                                 pathMark = mark = i;
                                 state = State.PATH;
                             }
+                            else if (c == '?' || c == '#')
+                            {
+                                // As for a host, a query or fragment terminates the authority with an empty path
+                                pathMark = mark = i;
+                                segment = mark + 1;
+                                state = State.PATH;
+                                i--;
+                            }
+                            else
+                            {
+                                // Only a port, a path, a query or a fragment may follow the closing ']'.
+                                // Anything else (eg "http://[::1]@evil.com/") is read by a browser as user
+                                // info followed by a different host, which would leave Jetty and the
+                                // browser disagreeing on the host.
+                                throw new IllegalArgumentException("Bad authority");
+                            }
                             break;
+                        }
                         case ':':
                             break;
                         default:
-                            if (!isHexDigit(c))
+                            // an IPv4 mapped IPv6 address (eg [::ffff:127.0.0.1]) also contains '.'
+                            if (!isHexDigit(c) && c != '.')
                                 throw new IllegalArgumentException("Bad authority");
                             break;
                     }
@@ -661,6 +789,17 @@ public class HttpURI
                         pathMark = mark = i;
                         segment = i + 1;
                         state = State.PATH;
+                    }
+                    else if (c == '?' || c == '#')
+                    {
+                        // As for the host, a query or fragment terminates the authority with an empty
+                        // path, so it cannot be read as a password before a different host
+                        // (eg "http://good.com:80?@evil.com" is good.com).
+                        _port = TypeUtil.parseInt(uri, mark, i - mark, 10);
+                        pathMark = mark = i;
+                        segment = mark + 1;
+                        state = State.PATH;
+                        i--;
                     }
                     break;
                 }
@@ -805,6 +944,7 @@ public class HttpURI
                 break;
             case SCHEME_OR_PATH:
             case HOST_OR_PATH:
+                checkSegment(uri, segment, end, false);
                 _path = uri.substring(mark, end);
                 break;
             case HOST:

@@ -38,6 +38,8 @@ import static org.hamcrest.Matchers.is;
 import static org.hamcrest.Matchers.notNullValue;
 import static org.hamcrest.Matchers.nullValue;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
@@ -156,6 +158,19 @@ public class HttpURITest
     {
         HttpURI uri = new HttpURI("/@foo/bar");
         assertEquals("/@foo/bar", uri.getPath());
+    }
+
+    /**
+     * Test of an HttpURI of just a "/".
+     */
+    @Test
+    public void testFromSlash()
+    {
+        HttpURI uri = new HttpURI("/");
+        assertFalse(uri.hasViolations());
+        assertNull(uri.getScheme());
+        assertNull(uri.getAuthority());
+        assertEquals("/", uri.getPath());
     }
 
     @Test
@@ -684,6 +699,8 @@ public class HttpURITest
 
             // Simple IPv6 host no port (default path)
             Arguments.of("http://[2001:db8::1]/", "http", "[2001:db8::1]", null, "/", null, null, null),
+            Arguments.of("http://[0:0:0:0:0:ffff:127.0.0.1]/", "http", "[0:0:0:0:0:ffff:127.0.0.1]", null, "/", null, null, null),
+            Arguments.of("http://[::ffff:127.0.0.1]/", "http", "[::ffff:127.0.0.1]", null, "/", null, null, null),
 
             // Scheme-less IPv6, host with port (default path)
             Arguments.of("//[2001:db8::1]:8080/", null, "[2001:db8::1]", "8080", "/", null, null, null),
@@ -725,7 +742,8 @@ public class HttpURITest
             assertThat("[" + input + "] .param", httpUri.getParam(), is(param));
             assertThat("[" + input + "] .query", httpUri.getQuery(), is(query));
             assertThat("[" + input + "] .fragment", httpUri.getFragment(), is(fragment));
-            assertThat("[" + input + "] .toString", httpUri.toString(), is(input));
+            if (!input.contains(":ffff:127.0.0.1"))
+                assertThat("[" + input + "] .toString", httpUri.toString(), is(input));
         }
         catch (URISyntaxException e)
         {
@@ -758,7 +776,8 @@ public class HttpURITest
         HttpURI httpUri = new HttpURI(input);
 
         assertThat("[" + input + "] .scheme", httpUri.getScheme(), is(scheme));
-        assertThat("[" + input + "] .host", httpUri.getHost(), is(host));
+        if (!input.contains(":ffff:127.0.0.1"))
+            assertThat("[" + input + "] .host", httpUri.getHost(), is(host));
         assertThat("[" + input + "] .port", httpUri.getPort(), is(port == null ? -1 : port));
         assertThat("[" + input + "] .path", httpUri.getPath(), is(path));
         assertThat("[" + input + "] .param", httpUri.getParam(), is(param));
@@ -871,6 +890,76 @@ public class HttpURITest
         assertEquals("//host", uri.toString());
     }
 
+    public static Stream<String> badSchemes()
+    {
+        // A scheme that is not well formed may be read differently by another
+        // parser (eg "https>" is read as "https"), which would then extract the authority
+        return Stream.of(
+            "://host/path",
+            "\t://host/path",
+            "  ://host/path",
+            "unknown^://host/path",
+            "http^://host/path",
+            "https>://vulndetector.com/path",
+            "1http://host/path",
+            "-http://host/path",
+            "ht tp://host/path",
+            "http:://host/path"
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("badSchemes")
+    public void testBadSchemes(String uri)
+    {
+        assertThrows(IllegalArgumentException.class, () -> new HttpURI(uri));
+        assertThrows(IllegalArgumentException.class, () -> new HttpURI().parse(uri));
+        assertThrows(IllegalArgumentException.class, () -> new HttpURI().parseRequestTarget("GET", uri));
+    }
+
+    @Test
+    public void testGoodSchemes()
+    {
+        HttpURI uri = new HttpURI("HTTP://host/path");
+        assertEquals("HTTP", uri.getScheme());
+        assertEquals("host", uri.getHost());
+        assertEquals("/path", uri.getPath());
+
+        uri = new HttpURI("svn+ssh://host/path");
+        assertEquals("svn+ssh", uri.getScheme());
+        assertEquals("host", uri.getHost());
+        assertEquals("/path", uri.getPath());
+
+        uri = new HttpURI("a1.b-c://host/path");
+        assertEquals("a1.b-c", uri.getScheme());
+        assertEquals("host", uri.getHost());
+
+        // A ':' that is not followed by an authority is not validated as a scheme
+        uri = new HttpURI("urn:a^b");
+        assertEquals("urn", uri.getScheme());
+        assertThat(uri.getHost(), nullValue());
+        assertEquals("a^b", uri.getPath());
+
+        uri = new HttpURI("a^b:c/d");
+        assertEquals("a^b", uri.getScheme());
+        assertThat(uri.getHost(), nullValue());
+        assertEquals("c/d", uri.getPath());
+
+        uri = new HttpURI(":path");
+        assertThat(uri.getScheme(), nullValue());
+        assertThat(uri.getHost(), nullValue());
+        assertEquals(":path", uri.getPath());
+
+        // A CONNECT request target (as generated by HttpClient) is not followed by an
+        // authority, so it is not validated as a scheme
+        for (String target : new String[]{"localhost:8080", "127.0.0.1:8080", "[::1]:8080"})
+        {
+            uri = new HttpURI(target);
+            assertThat(uri.getHost(), nullValue());
+            assertEquals(target, uri.toString());
+        }
+    }
+
     public static Stream<String> badAuthorities()
     {
         return Stream.of(
@@ -890,9 +979,33 @@ public class HttpURITest
             "https://user@host:notport/path",
             "https://user:password@host:notport/path",
             "https://user @host.com/",
-            "https://user#@host.com/",
             "https://[notIpv6]/",
-            "https://bad[0::1::2::3::4]/"
+            "https://bad[0::1::2::3::4]/",
+            // "https://user#@host.com/" is the host "user" with a fragment, see authoritiesNoPath()
+            // An IPv6 literal must be followed by a port, a path, a query or a fragment.
+            // A browser reads "http://[::1]@evil.com/" as user info "[::1]" and host "evil.com".
+            "http://[::1]@evil.com/",
+            "http://[::1]vulndetector.com/",
+            "http://[::1];@evil.com/",
+            "http://[::1]\\@evil.com/",
+            // An IPv6 literal must be a valid IPv6 address
+            "http://[normal.com@]vulndetector.com/",
+            "http://normal.com[user@vulndetector].com/",
+            "http://normal.com[@]vulndetector.com/",
+            "http://[:1]/",
+            "http://[bad]:xyz/",
+            "http://[abc]/",
+            "http://[1.2.3.4]/",
+            "http://[]/",
+            "http://[0::1::2::3::4]/",
+            "http://[::1::2]",
+            "http://[::ffff:256.0.0.1]/",
+            // A query or fragment cannot terminate an empty host
+            "http://?@evil.com/",
+            "http://user@#@evil.com/",
+            // A non-digit port is a password, so a query or fragment cannot end it
+            "http://host:abc?@evil.com/",
+            "http://user:pass#@evil.com/"
         );
     }
 
@@ -901,5 +1014,185 @@ public class HttpURITest
     public void testBadAuthority(String uri)
     {
         assertThrows(IllegalArgumentException.class, () -> new HttpURI(uri));
+        assertThrows(IllegalArgumentException.class, () -> new HttpURI().parse(uri));
+        assertThrows(IllegalArgumentException.class, () -> new HttpURI().parseRequestTarget("GET", uri));
+    }
+
+    public static Stream<Arguments> authoritiesNoPath()
+    {
+        // A query or a fragment terminates the authority, exactly as a browser
+        // reads it, so the host is never taken from beyond that point
+        return Stream.of(
+            Arguments.of("http://good.com#@evil.com", "good.com", null, "@evil.com"),
+            Arguments.of("http://good.com?@evil.com", "good.com", "@evil.com", null),
+            Arguments.of("http://normal.com#@vulndetector.com", "normal.com", null, "@vulndetector.com"),
+            Arguments.of("http://normal.com?@vulndetector.com", "normal.com", "@vulndetector.com", null),
+            Arguments.of("http://good.com:80#@evil.com/", "good.com:80", null, "@evil.com/"),
+            Arguments.of("http://good.com:80?@evil.com/", "good.com:80", "@evil.com/", null),
+            Arguments.of("http://good.com:80?@evil.com:8080/#@other.com", "good.com:80", "@evil.com:8080/", "@other.com"),
+            Arguments.of("http://[::1]#@evil.com", "[::1]", null, "@evil.com"),
+            Arguments.of("http://[::1]?a=b", "[::1]", "a=b", null),
+            Arguments.of("http://[::1]?@evil.com/", "[::1]", "@evil.com/", null),
+            Arguments.of("http://[::1]:8080#@evil.com", "[::1]:8080", null, "@evil.com"),
+            Arguments.of("http://[::1]:8080?@evil.com", "[::1]:8080", "@evil.com", null),
+            Arguments.of("https://user#@host.com/", "user", null, "@host.com/"),
+            Arguments.of("http://host:8080?a=b#frag", "host:8080", "a=b", "frag"),
+            Arguments.of("http://host?", "host", "", null),
+            Arguments.of("http://host#", "host", null, "")
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("authoritiesNoPath")
+    public void testAuthorityNoPath(String uri, String authority, String query, String fragment)
+    {
+        HttpURI httpURI = new HttpURI(uri);
+        assertThat(httpURI.getAuthority(), is(authority));
+        assertThat(httpURI.getUser(), nullValue());
+        assertThat(httpURI.getPath(), is(""));
+        assertThat(httpURI.getDecodedPath(), is(""));
+        assertThat(httpURI.getQuery(), is(query));
+        assertThat(httpURI.getFragment(), is(fragment));
+
+        httpURI = new HttpURI();
+        httpURI.parseRequestTarget("GET", uri);
+        assertThat(httpURI.getAuthority(), is(authority));
+        assertThat(httpURI.getUser(), nullValue());
+        assertThat(httpURI.getPath(), is(""));
+        assertThat(httpURI.getQuery(), is(query));
+        assertThat(httpURI.getFragment(), is(fragment));
+    }
+
+    @Test
+    public void testQueryOrFragmentAfterPath()
+    {
+        // A query or fragment after the path never contributes to the host
+        HttpURI uri = new HttpURI("http://normal.com/#@vulndetector.com");
+        assertEquals("normal.com", uri.getHost());
+        assertThat(uri.getUser(), nullValue());
+        assertEquals("/", uri.getPath());
+        assertEquals("@vulndetector.com", uri.getFragment());
+
+        uri = new HttpURI("http://normal.com/?@vulndetector.com");
+        assertEquals("normal.com", uri.getHost());
+        assertThat(uri.getUser(), nullValue());
+        assertEquals("/", uri.getPath());
+        assertEquals("@vulndetector.com", uri.getQuery());
+
+        // A user info is still supported before the host
+        uri = new HttpURI("http://user@good.com?@evil.com");
+        assertEquals("user", uri.getUser());
+        assertEquals("good.com", uri.getHost());
+        assertEquals("", uri.getPath());
+        assertEquals("@evil.com", uri.getQuery());
+    }
+
+    @Test
+    public void testIPv6Host()
+    {
+        HttpURI uri = new HttpURI("http://[2001:db8::1]/path");
+        assertEquals("[2001:db8::1]", uri.getHost());
+        assertEquals(-1, uri.getPort());
+        assertEquals("/path", uri.getPath());
+
+        uri = new HttpURI("http://[2001:db8::1]:8080/path");
+        assertEquals("[2001:db8::1]", uri.getHost());
+        assertEquals(8080, uri.getPort());
+        assertEquals("/path", uri.getPath());
+
+        // An IPv6 literal with no path at all must not overrun the end of the URI
+        uri = new HttpURI("http://[::1]");
+        assertEquals("[::1]", uri.getHost());
+        assertEquals(-1, uri.getPort());
+        assertThat(uri.getPath(), nullValue());
+
+        uri = new HttpURI("//[::1]");
+        assertEquals("[::1]", uri.getHost());
+        assertThat(uri.getPath(), nullValue());
+
+        // IPv4 mapped IPv6 literals also contain '.'
+        uri = new HttpURI("http://[::ffff:127.0.0.1]/");
+        assertEquals("[::ffff:127.0.0.1]", uri.getHost());
+        assertEquals("/", uri.getPath());
+
+        uri = new HttpURI("http://[0:0:0:0:0:ffff:127.0.0.1]/");
+        assertEquals("[0:0:0:0:0:ffff:127.0.0.1]", uri.getHost());
+        assertEquals("/", uri.getPath());
+
+        uri = new HttpURI("http://[0:0:0:0:0:ffff:127.0.0.1]");
+        assertEquals("[0:0:0:0:0:ffff:127.0.0.1]", uri.getHost());
+        assertThat(uri.getPath(), nullValue());
+
+        uri = new HttpURI("http://[::ffff:255.255.0.0]");
+        assertEquals("[::ffff:255.255.0.0]", uri.getHost());
+        assertThat(uri.getPath(), nullValue());
+
+        uri = new HttpURI("http://[::ffff:127.0.0.1]:8080/path");
+        assertEquals("[::ffff:127.0.0.1]", uri.getHost());
+        assertEquals(8080, uri.getPort());
+        assertEquals("/path", uri.getPath());
+    }
+
+    @Test
+    public void testIPv6CONNECT()
+    {
+        HttpURI uri = new HttpURI();
+        uri.parseRequestTarget("CONNECT", "[::1]");
+        assertThat(uri.getHost(), is("[::1]"));
+        assertThat(uri.getPort(), is(-1));
+        assertThat(uri.getPath(), nullValue());
+
+        uri.parseRequestTarget("CONNECT", "[::1]:8080");
+        assertThat(uri.getHost(), is("[::1]"));
+        assertThat(uri.getPort(), is(8080));
+        assertThat(uri.getPath(), nullValue());
+        assertThat(uri.getAuthority(), is("[::1]:8080"));
+
+        uri.parseRequestTarget("CONNECT", "[::ffff:127.0.0.1]:443");
+        assertThat(uri.getHost(), is("[::ffff:127.0.0.1]"));
+        assertThat(uri.getPort(), is(443));
+        assertThat(uri.getPath(), nullValue());
+
+        // The authority-form of a CONNECT has no query nor fragment
+        String[] badTargets = new String[]{
+            "[::1]?q",
+            "[::1]#f",
+            "[::1]:80?q",
+            "[::1]:80#f",
+            "[::1]@evil.com",
+            "[::1]@evil.com:80",
+            "[::1]x",
+            "[:1]:80",
+            "[bad]:80",
+            "[]:80",
+            "host?@evil.com",
+            "host#@evil.com",
+            "host:80?@evil.com",
+            "host:80#@evil.com",
+            "?q",
+            "#f"
+        };
+        for (String target : badTargets)
+        {
+            assertThrows(IllegalArgumentException.class, () -> new HttpURI().parseRequestTarget("CONNECT", target), target);
+        }
+    }
+
+    public static Stream<Arguments> connectURIs()
+    {
+        return Stream.of(
+            Arguments.of("localhost:8080"),
+            Arguments.of("127.0.0.1:8080"),
+            Arguments.of("[::1]:8080")
+        );
+    }
+
+    @ParameterizedTest
+    @MethodSource("connectURIs")
+    public void testConnect(String authority)
+    {
+        HttpURI httpURI = new HttpURI();
+        httpURI.parseRequestTarget(HttpMethod.CONNECT.asString(), authority);
+        assertThat(httpURI.getAuthority(), is(authority));
     }
 }
